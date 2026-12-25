@@ -28,3 +28,80 @@ def test_none_reads_process_env(monkeypatch):
     monkeypatch.setattr(vlm, "dotenv_values", lambda *a, **k: {})  # ignore any real .env
     monkeypatch.setenv("NVIDIA_MODEL", "from-process")
     assert load_vlm_config().model == "from-process"
+
+
+def test_openai_profile_uses_openai_default_and_falls_back_key_and_model():
+    config = load_vlm_config(
+        env={
+            "OPENAI_BASE_URL": "https://compatible.example/v1",
+            "NVIDIA_API_KEY": "legacy-key",
+            "NVIDIA_MODEL": "legacy-model",
+            "NVIDIA_BASE_URL": "https://nvidia.example/v1",
+        }
+    )
+    assert config.api_key == "legacy-key"
+    assert config.model == "legacy-model"
+    assert config.base_url == "https://compatible.example/v1"
+
+
+def test_openai_profile_defaults_to_openai_url_not_nvidia_url():
+    config = load_vlm_config(
+        env={"OPENAI_API_KEY": "openai-key", "NVIDIA_BASE_URL": "https://nvidia.example/v1"}
+    )
+    assert config.base_url == "https://api.openai.com/v1"
+
+
+def test_gui_model_and_key_overrides_preserve_legacy_nvidia_endpoint():
+    config = load_vlm_config(
+        env={"NVIDIA_API_KEY": "legacy-key", "NVIDIA_MODEL": "legacy-model"},
+        api_key="gui-key",
+        model="gui-model",
+    )
+    assert config.api_key == "gui-key"
+    assert config.model == "gui-model"
+    assert config.base_url == "https://integrate.api.nvidia.com/v1"
+
+
+def test_gui_model_override_alone_does_not_send_nvidia_key_to_openai():
+    config = load_vlm_config(
+        env={
+            "NVIDIA_API_KEY": "legacy-key",
+            "NVIDIA_MODEL": "legacy-model",
+            "NVIDIA_BASE_URL": "https://nvidia.example/v1",
+        },
+        model="gui-model",
+    )
+    assert config.api_key == "legacy-key"
+    assert config.model == "gui-model"
+    assert config.base_url == "https://nvidia.example/v1"
+
+
+def test_gui_overrides_alone_still_use_openai_default():
+    config = load_vlm_config(env={}, api_key="gui-key", model="gui-model")
+    assert config.api_key == "gui-key"
+    assert config.model == "gui-model"
+    assert config.base_url == "https://api.openai.com/v1"
+
+
+def test_openai_values_take_precedence_and_gui_overrides_fields():
+    config = load_vlm_config(
+        env={
+            "OPENAI_API_KEY": "env-key",
+            "OPENAI_MODEL": "env-model",
+            "OPENAI_BASE_URL": "https://env.example/v1",
+            "NVIDIA_API_KEY": "legacy-key",
+            "NVIDIA_MODEL": "legacy-model",
+        },
+        api_key="gui-key",
+        model="gui-model",
+    )
+    assert (config.api_key, config.model) == ("gui-key", "gui-model")
+    assert config.base_url == "https://env.example/v1"
+
+
+def test_openai_request_options_take_precedence():
+    config = load_vlm_config(
+        env={"OPENAI_API_KEY": "k", "OPENAI_TIMEOUT_S": "3",
+             "NVIDIA_TIMEOUT_S": "7", "OPENAI_MAX_TOKENS": "100"}
+    )
+    assert config.timeout_s == 3.0 and config.max_tokens == 100

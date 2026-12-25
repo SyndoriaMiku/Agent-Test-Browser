@@ -476,3 +476,32 @@ def test_a_stopped_run_reports_the_stopped_status(tmp_path, clock):
     statuses = [e["status"] for e in _events(q) if e["event"] == "status"]
     assert "stopped" in statuses
     assert "finished" not in statuses
+
+
+def test_default_vlm_factory_accepts_gui_overrides(monkeypatch):
+    captured = {}
+
+    def fake_config(**kwargs):
+        captured.update(kwargs)
+        return object()
+
+    class RecordingClient:
+        def __init__(self, config):
+            captured["config"] = config
+
+    monkeypatch.setattr(gui_runner, "load_vlm_config", fake_config)
+    monkeypatch.setattr(gui_runner, "VLMClient", RecordingClient)
+    q = queue.Queue()
+    runner = GuiRunner(q)
+    runner._vlm_overrides = {
+        "api_key": "gui-key",
+        "base_url": "https://example.test/v1",
+        "model": "gui-model",
+    }
+    runner._make_vlm(Settings())
+    assert captured == {
+        "api_key": "gui-key",
+        "base_url": "https://example.test/v1",
+        "model": "gui-model",
+        "config": captured["config"],
+    }

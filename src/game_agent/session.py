@@ -28,6 +28,7 @@ the action as ``RATE_LIMITED`` because the last action was too recent.
 import asyncio
 import contextlib
 import hashlib
+import random
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -50,6 +51,13 @@ The validator rejects an action when less than ``min_action_interval_ms``
 passed since the previous one.  Floating-point rounding can leave the
 interval a fraction of a microsecond short, so the pace sleeps a hair
 longer and the wait is never borderline.
+"""
+
+_DELAY_POLL_S = 0.5
+"""Slice used while waiting between model calls.
+
+Sleeping in short slices lets Pause freeze the countdown and Stop end the
+wait without the next model call.
 """
 
 _UNCHANGED_EXEMPT_ACTIONS = frozenset({"wait", "move", "release"})
@@ -194,6 +202,9 @@ class Session:
         self._last_decision: Decision | None = None
         self._repeat_counts: dict[tuple[str, bytes], int] = {}
         self._repeat_key: tuple[str, bytes] | None = None
+        self._last_obs: Observation | None = None
+        self._delay_remaining_s = 0.0
+        self._delay_total_s = 0.0
 
     async def run(self, goal: str, max_cycles: int = 50) -> SessionResult:
         """Run the loop until the session ends.
@@ -235,6 +246,11 @@ class Session:
                     reason = "action budget exhausted"
                     break
 
+                if self._cycles > 0 and await self._delay():
+                    self._machine.transition(State.STOPPED)
+                    reason = "stop requested"
+                    break
+
                 self._cycles += 1
                 self._machine.transition(State.OBSERVING)
                 await self._pace()
@@ -250,6 +266,7 @@ class Session:
                     reason = f"screenshot failed ({exc})"
                     self._fail_observation()
                     break
+                self._last_obs = obs
                 self._log_observation(obs)
 
                 self._machine.transition(State.DECIDING)
@@ -319,6 +336,16 @@ class Session:
     def remaining_actions(self) -> int:
         """How many actions are left before the session budget runs out."""
         return self._state.remaining_action_budget()
+
+    @property
+    def delay_remaining_s(self) -> float:
+        """Seconds left in the current inter-model wait (0 when not waiting)."""
+        return self._delay_remaining_s
+
+    @property
+    def delay_total_s(self) -> float:
+        """Total seconds of the current inter-model wait (0 when not waiting)."""
+        return self._delay_total_s
 
     def pause(self) -> None:
         """Ask the session to wait at the next cycle boundary.
@@ -458,6 +485,47 @@ class Session:
         elapsed = self._clock.now() - last_action_at
         if elapsed < interval:
             await self._sleep(interval - elapsed + _PACE_MARGIN_S)
+
+    async def _delay(self) -> bool:
+        """Wait a random interval between model calls.
+
+        A fresh duration is drawn uniformly from
+        ``[model_delay_min_s, model_delay_max_s]`` for every wait.  The
+        wait sleeps in short slices so a paused session freezes the
+        countdown (and resumes with the remainder) while a stopped
+        session leaves immediately without the next model call.
+
+        Returns:
+            True when the session was stopped during the wait.
+        """
+        low = self._settings.model_delay_min_s
+        high = self._settings.model_delay_max_s
+        if high <= 0:
+            return False
+        chosen = random.uniform(low, high)
+        self._delay_total_s = chosen
+        self._delay_remaining_s = chosen
+        self._log_delay(chosen)
+        try:
+            while self._delay_remaining_s > 0:
+                if self._stopped:
+                    return True
+                if self._paused:
+                    await self._sleep(_DELAY_POLL_S)
+                    continue
+                step = min(_DELAY_POLL_S, self._delay_remaining_s)
+                await self._sleep(step)
+                self._delay_remaining_s = max(0.0, self._delay_remaining_s - step)
+            return self._stopped
+        finally:
+            self._delay_remaining_s = 0.0
+            self._delay_total_s = 0.0
+
+    def _log_delay(self, delay_s: float) -> None:
+        """Record the chosen random wait when the logger supports it."""
+        log_delay = getattr(self._logger, "log_delay", None)
+        if self._logger is not None and callable(log_delay) and self._last_obs:
+            log_delay(self._last_obs, delay_s)
 
     def _with_grid(self, obs: Observation) -> Observation:
         """Return the observation the model should see.

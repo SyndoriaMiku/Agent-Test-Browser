@@ -94,6 +94,38 @@ async def test_pause_between_cycles_blocks_the_next_cycle(tmp_path, clock):
     assert events[shots[1] + 1] == "sleep"      # cycle 2 waited at the gate
     assert events[:shots[2]].count("sleep") >= 2
 
+async def test_pause_freezes_the_random_delay_and_resumes_the_remainder(tmp_path, clock):
+    ctrl = FakeController(tmp_path, [b"A", b"B", b"C"])
+    vlm = FakeVLM([dec({"type": "click", "x": 1, "y": 1}),
+                   dec({"type": "done", "summary": "ok"})])
+    session_ref = {}
+    delay_sleeps = {"count": 0}
+    events = []
+
+    async def sleep(seconds):
+        clock.advance(seconds)
+        events.append(seconds)
+        if seconds == 0.5:
+            delay_sleeps["count"] += 1
+            if delay_sleeps["count"] == 1:
+                session_ref["s"].pause()
+            elif delay_sleeps["count"] == 3:
+                session_ref["s"].resume()
+
+    session = Session(ctrl, vlm, Settings(),
+                      clock=clock, sleep=sleep)
+    # Use a 1.0s delay so the 0.5s slices are observable.
+    from dataclasses import replace
+    session._settings = replace(session._settings,
+                                model_delay_min_s=1.0,
+                                model_delay_max_s=1.0)
+    session_ref["s"] = session
+    result = await session.run("goal", max_cycles=5)
+    assert result.state == State.DONE
+    assert events.count(0.5) >= 2                  # one waiting slice + one paused poll
+    assert delay_sleeps["count"] >= 2
+
+
 async def test_failed_action_is_logged(tmp_path, clock):
     ctrl = FakeController(tmp_path, [b"A"])
     ctrl.fail_execute = {"click"}

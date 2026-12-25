@@ -302,3 +302,60 @@ async def test_verification_screenshot_error_recovers_before_the_cap(tmp_path, c
     assert vlm.calls == 2                    # the first failure was recorded and recovered
     assert len(ctrl.executed) == 2
     assert ctrl.release_calls == 1
+
+
+async def test_random_delay_between_calls_uses_chosen_bounds(tmp_path, clock, monkeypatch):
+    sleeps = []
+    async def record_sleep(seconds):
+        sleeps.append(seconds)
+        clock.advance(seconds)
+
+    monkeypatch.setattr("game_agent.session.random.uniform", lambda low, high: 30.5)
+    ctrl = FakeController(tmp_path, [b"A", b"B", b"C"])
+    vlm = FakeVLM([dec({"type": "click", "x": 1, "y": 1}),
+                   dec({"type": "click", "x": 2, "y": 2}),
+                   dec({"type": "done", "summary": "ok"})])
+    settings = Settings(model_delay_min_s=30.0, model_delay_max_s=32.0)
+    session = Session(ctrl, vlm, settings, clock=clock, sleep=record_sleep)
+    result = await session.run("goal", max_cycles=5)
+    assert result.state == State.DONE
+    assert vlm.calls == 3
+    assert sum(1 for s in sleeps if s == 0.5) >= 2 * 61  # 30.5s sliced twice
+
+
+async def test_random_delay_stop_during_wait_skips_next_model_call(tmp_path, clock):
+    async def stop_during_wait(seconds):
+        clock.advance(seconds)
+        session.stop()
+
+    ctrl = FakeController(tmp_path, [b"A", b"B"])
+    vlm = FakeVLM([dec({"type": "click", "x": 1, "y": 1}),
+                   dec({"type": "done", "summary": "ok"})])
+    settings = Settings(model_delay_min_s=30.0, model_delay_max_s=30.0)
+    session = Session(ctrl, vlm, settings, clock=clock, sleep=stop_during_wait)
+    result = await session.run("goal", max_cycles=5)
+    assert result.state == State.STOPPED
+    assert vlm.calls == 1
+
+
+async def test_random_delay_logs_delay_event(tmp_path, clock):
+    import json
+    from game_agent.logging import SessionLogger
+
+    async def record_sleep(seconds):
+        clock.advance(seconds)
+
+    ctrl = FakeController(tmp_path, [b"A", b"B", b"C"])
+    vlm = FakeVLM([dec({"type": "click", "x": 1, "y": 1}),
+                   dec({"type": "done", "summary": "ok"})])
+    log = SessionLogger(tmp_path / "delay.jsonl", clock=clock)
+    settings = Settings(model_delay_min_s=30.0, model_delay_max_s=30.0)
+    session = Session(ctrl, vlm, settings, logger=log, clock=clock, sleep=record_sleep)
+    await session.run("goal", max_cycles=5)
+    log.close()
+    rows = [json.loads(line) for line in
+            (tmp_path / "delay.jsonl").read_text(encoding="utf-8").splitlines()]
+    delay_rows = [row for row in rows if row["event"] == "delay"]
+    assert len(delay_rows) == 1
+    assert delay_rows[0]["delay_s"] == 30.0
+    assert delay_rows[0]["observation_id"] == "obs-1"

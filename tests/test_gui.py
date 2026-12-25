@@ -26,16 +26,24 @@ class FakeRunner:
         self.started = None
         self.shutdown_timeouts = []
         self.release_shutdown = threading.Event()
+        self.closed = threading.Event()
         self.stops = 0
 
-    def start(self, url, goal, settings, viewport=None, grid_step=None):
+    def start(self, url, goal, settings, viewport=None, grid_step=None,
+              vlm_overrides=None):
         """Record the arguments of the run."""
         self.started = (url, goal, settings, viewport, grid_step)
+        self.vlm_overrides = vlm_overrides
 
     def shutdown(self, timeout=None):
         """Record the shutdown and wait until the test releases it."""
         self.shutdown_timeouts.append(timeout)
         self.release_shutdown.wait(10)
+        self.closed.set()
+
+    @property
+    def is_closed(self):
+        return self.closed.is_set()
 
     def stop(self):
         """Count the stop requests."""
@@ -51,6 +59,21 @@ class FakeRunner:
     def is_running(self):
         """Pretend the run is still going."""
         return True
+
+
+class SlowClosingRunner(FakeRunner):
+    """A previous runner whose shutdown returns before its worker is done."""
+
+    def shutdown(self, timeout=None):
+        self.shutdown_timeouts.append(timeout)
+
+    @property
+    def is_closed(self):
+        return self.closed.is_set()
+
+    @property
+    def is_running(self):
+        return not self.closed.is_set()
 
 
 class RunnerFactory:
@@ -101,6 +124,25 @@ def _pump_until(app, predicate, timeout=10.0):
             return
         time.sleep(0.02)
     raise AssertionError("the view never finished the pending start")
+
+
+@pytest.mark.gui
+def test_a_restart_does_not_start_while_previous_is_still_running(monkeypatch, app):
+    """shutdown(timeout=...) may return before a slow worker is actually done."""
+    factory = RunnerFactory()
+    monkeypatch.setattr(gui, "GuiRunner", factory)
+    app._url_var.set("about:blank")
+    app._goal_var.set("the goal")
+
+    previous = SlowClosingRunner(app._events)
+    app._runner = previous
+
+    app._start()
+    assert factory.runners == [], "the next run started while the old one was alive"
+
+    previous.closed.set()
+    _pump_until(app, lambda: bool(factory.runners))
+    assert len(factory.runners) == 1
 
 
 @pytest.mark.gui
@@ -172,3 +214,28 @@ def test_only_the_latest_start_survives_a_pending_close(monkeypatch, app):
 
     assert len(factory.runners) == 1
     assert factory.runners[0].started[1] == "second goal"
+
+
+@pytest.mark.gui
+def test_start_passes_byok_and_delay_fields_to_the_runner(monkeypatch, app):
+    factory = RunnerFactory()
+    monkeypatch.setattr(gui, "GuiRunner", factory)
+    app._url_var.set("about:blank")
+    app._goal_var.set("the goal")
+    app._api_key_var.set("gui-key")
+    app._base_url_var.set("https://example.test/v1")
+    app._model_var.set("gui-model")
+    app._delay_min_var.set("30")
+    app._delay_max_var.set("32")
+
+    app._start()
+
+    runner = factory.runners[0]
+    assert runner.vlm_overrides == {
+        "api_key": "gui-key",
+        "base_url": "https://example.test/v1",
+        "model": "gui-model",
+    }
+    assert runner.started[2].model_delay_min_s == 1800.0
+    assert runner.started[2].model_delay_max_s == 1920.0
+    assert "gui-key" not in str(runner.started)

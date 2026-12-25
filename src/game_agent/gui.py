@@ -19,8 +19,9 @@ import math
 import os
 import queue
 import threading
+import time
 import tkinter as tk
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from tkinter import scrolledtext, ttk
 from typing import Any
@@ -52,6 +53,9 @@ class _PendingRun:
 
     viewport: tuple[int, int]
     """The browser viewport of the run, in CSS pixels."""
+
+    vlm_overrides: dict[str, str] | None = None
+    """Optional BYOK fields entered in the GUI; blank fields fall back to env."""
 
 
 def _default_url() -> str:
@@ -95,6 +99,11 @@ class GameAgentGui(tk.Tk):
         self._goal_var = tk.StringVar()
         self._width_var = tk.StringVar(value="1280")
         self._height_var = tk.StringVar(value="720")
+        self._api_key_var = tk.StringVar()
+        self._base_url_var = tk.StringVar()
+        self._model_var = tk.StringVar()
+        self._delay_min_var = tk.StringVar()
+        self._delay_max_var = tk.StringVar()
         self._status_var = tk.StringVar(value="State: IDLE")
 
         self._runner: GuiRunner | None = None
@@ -154,6 +163,37 @@ class GameAgentGui(tk.Tk):
             self._stop_button,
         ):
             button.pack(side="left", padx=(0, 4))
+
+        byok = ttk.Frame(controls)
+        byok.grid(row=1, column=0, columnspan=9, sticky="ew", pady=(6, 0))
+        byok.columnconfigure(1, weight=2)
+        byok.columnconfigure(3, weight=2)
+        byok.columnconfigure(5, weight=2)
+        ttk.Label(byok, text="API Key").grid(row=0, column=0, padx=(0, 4))
+        ttk.Entry(byok, textvariable=self._api_key_var, width=28, show="*").grid(
+            row=0, column=1, sticky="ew", padx=(0, 8)
+        )
+        ttk.Label(byok, text="Base URL").grid(row=0, column=2, padx=(0, 4))
+        ttk.Entry(byok, textvariable=self._base_url_var, width=28).grid(
+            row=0, column=3, sticky="ew", padx=(0, 8)
+        )
+        ttk.Label(byok, text="Model").grid(row=0, column=4, padx=(0, 4))
+        ttk.Entry(byok, textvariable=self._model_var, width=22).grid(
+            row=0, column=5, sticky="ew"
+        )
+
+        delay = ttk.Frame(controls)
+        delay.grid(row=2, column=0, columnspan=9, sticky="ew", pady=(6, 0))
+        delay.columnconfigure(1, weight=1)
+        delay.columnconfigure(3, weight=1)
+        ttk.Label(delay, text="Delay min (min)").grid(row=0, column=0, padx=(0, 4))
+        ttk.Entry(delay, textvariable=self._delay_min_var, width=8).grid(
+            row=0, column=1, sticky="w", padx=(0, 8)
+        )
+        ttk.Label(delay, text="Delay max (min)").grid(row=0, column=2, padx=(0, 4))
+        ttk.Entry(delay, textvariable=self._delay_max_var, width=8).grid(
+            row=0, column=3, sticky="w"
+        )
 
         content = ttk.Frame(self, padding=(8, 4, 8, 4))
         content.grid(row=1, column=0, sticky="nsew")
@@ -216,8 +256,24 @@ class GameAgentGui(tk.Tk):
             self._report_error(f"Invalid settings: {exc}")
             return
 
+        delay = self._read_delay(
+            (settings.model_delay_min_s, settings.model_delay_max_s)
+        )
+        if delay is None:
+            return
+        if delay != (settings.model_delay_min_s, settings.model_delay_max_s):
+            settings = replace(
+                settings,
+                model_delay_min_s=delay[0],
+                model_delay_max_s=delay[1],
+            )
+
         pending = _PendingRun(
-            url=url, goal=goal, settings=settings, viewport=viewport
+            url=url,
+            goal=goal,
+            settings=settings,
+            viewport=viewport,
+            vlm_overrides=self._read_vlm_overrides(),
         )
         if self._pending is not None:
             # A close is already on its way: only the latest run is kept,
@@ -248,7 +304,10 @@ class GameAgentGui(tk.Tk):
         def close() -> None:
             """Shut the previous runner down and report that it is done."""
             try:
-                previous.shutdown(timeout=_SHUTDOWN_TIMEOUT)
+                while not previous.is_closed:
+                    previous.shutdown(timeout=_SHUTDOWN_TIMEOUT)
+                    if not previous.is_closed:
+                        time.sleep(0.05)
             finally:
                 events.put({"event": "previous_closed"})
 
@@ -282,6 +341,7 @@ class GameAgentGui(tk.Tk):
                 pending.settings,
                 viewport=pending.viewport,
                 grid_step=100,
+                vlm_overrides=pending.vlm_overrides,
             )
         except Exception as exc:
             self._runner = None
@@ -424,12 +484,59 @@ class GameAgentGui(tk.Tk):
             return None
         return width, height
 
+    def _read_delay(
+        self, defaults: tuple[float, float] = (0.0, 0.0)
+    ) -> tuple[float, float] | None:
+        """Read the random-wait bounds in minutes and return them in seconds.
+
+        When both fields are blank the configured defaults (environment or
+        ``Settings``) are kept; a filled field overrides its bound, with a
+        blank companion counting as zero minutes.
+        """
+        raw_min = self._delay_min_var.get().strip()
+        raw_max = self._delay_max_var.get().strip()
+        if not raw_min and not raw_max:
+            return defaults
+        try:
+            low_min = float(raw_min or "0")
+            high_min = float(raw_max or "0")
+        except ValueError:
+            self._report_error("Delay bounds must be numbers (minutes)")
+            return None
+        if not (math.isfinite(low_min) and math.isfinite(high_min)):
+            self._report_error("Delay bounds must be finite numbers")
+            return None
+        if low_min < 0 or high_min < 0:
+            self._report_error("Delay bounds must be non-negative")
+            return None
+        if low_min > high_min:
+            self._report_error("Delay min must not exceed delay max")
+            return None
+        return low_min * 60.0, high_min * 60.0
+
+    def _read_vlm_overrides(self) -> dict[str, str]:
+        """Read the optional BYOK entries; blank fields are omitted."""
+        overrides: dict[str, str] = {}
+        for key, var in (
+            ("api_key", self._api_key_var),
+            ("base_url", self._base_url_var),
+            ("model", self._model_var),
+        ):
+            value = var.get().strip()
+            if value:
+                overrides[key] = value
+        return overrides
+
     def _refresh_status(self) -> None:
         """Refresh the status line from the session and usage tracker."""
         session = getattr(self._runner, "_session", None) if self._runner else None
+        waiting_s = None
         if session is not None:
             cycles = getattr(session, "cycles", self._cycles)
             remaining = getattr(session, "remaining_actions", self._remaining)
+            delay_remaining = getattr(session, "delay_remaining_s", 0.0)
+            if isinstance(delay_remaining, (int, float)) and delay_remaining > 0:
+                waiting_s = float(delay_remaining)
             if isinstance(cycles, int):
                 self._cycles = cycles
             if isinstance(remaining, int):
@@ -456,8 +563,10 @@ class GameAgentGui(tk.Tk):
             f"State: {state}",
             f"Cycles: {self._cycles}",
             f"Remaining: {remaining_text}",
-            f"Tokens: {tokens}",
         ]
+        if waiting_s is not None:
+            parts.append(f"waiting {waiting_s:.1f}s")
+        parts.append(f"Tokens: {tokens}")
         cost = self._usage.cost_usd(self._input_price, self._output_price)
         if cost is not None:
             parts.append(f"Cost: ${cost:.6f}")

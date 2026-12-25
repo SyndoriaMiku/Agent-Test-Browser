@@ -1,6 +1,7 @@
 """JSONL session logger: one JSON object per line, LF-terminated.
 
-Each record carries ``event``, ``timestamp``, and ``observation_id`` and
+Each record carries ``event``, ``timestamp``, and ``observation_id`` (``delay``
+records also carry the chosen wait in seconds) and
 contains only data derived from the ``Observation``/``Decision``/``Action``/
 ``ValidationResult`` passed in, plus caller-supplied free text (the verify
 record's ``note``) and the model name and token counts of the model record
@@ -93,6 +94,17 @@ class SessionLogger:
                 "prompt_tokens": counts.get("prompt_tokens", 0),
                 "completion_tokens": counts.get("completion_tokens", 0),
                 "total_tokens": counts.get("total_tokens", 0),
+            }
+        )
+
+    def log_delay(self, observation: Observation, delay_s: float) -> None:
+        """Record a random wait between model calls and its chosen length."""
+        self._write(
+            {
+                "event": "delay",
+                "timestamp": self._clock.now(),
+                "observation_id": observation.observation_id,
+                "delay_s": delay_s,
             }
         )
 

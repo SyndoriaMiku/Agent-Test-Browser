@@ -99,9 +99,16 @@ def test_format_runner_events():
     assert "goal reported complete" in end
     assert "boom" in format_event({"event": "error", "message": "boom"})
 
+
+def test_format_delay_event():
+    s = format_event({"event": "delay", "observation_id": "obs-1",
+                      "delay_s": 31.4})
+    assert "delay" in s and "obs-1" in s and "31.4" in s
+    assert format_event({"event": "delay"}) == "delay"
+
 def test_format_event_never_crashes_on_missing_or_null_fields():
     for kind in ("observation", "decision", "action", "verify", "model",
-                 "status", "session_end", "error", "weird"):
+                 "delay", "status", "session_end", "error", "weird"):
         assert isinstance(format_event({"event": kind}), str)
         assert isinstance(format_event({"event": kind, "decision": None,
                                         "action": None, "screenshot_path": None,

@@ -150,7 +150,9 @@ class GuiRunner:
         """Store the queue, the factories and the session keyword arguments."""
         self._queue = queue
         self._controller_factory = controller_factory or _run_controller_factory()
+        self._custom_vlm_factory = vlm_factory is not None
         self._vlm_factory = vlm_factory or _default_vlm_factory
+        self._vlm_overrides: dict[str, str] = {}
         kwargs = dict(session_kwargs or {})
         self._logger_out = kwargs.pop("logger_out", None)
         # ``grid_step`` belongs to ``start``; a copy in ``session_kwargs``
@@ -179,6 +181,7 @@ class GuiRunner:
         settings: Settings,
         viewport: tuple[int, int] | None = None,
         grid_step: int | None = 100,
+        vlm_overrides: dict[str, str] | None = None,
     ) -> None:
         """Start a run on a background thread.
 
@@ -191,6 +194,9 @@ class GuiRunner:
                 for the coordinate checks.
             grid_step: Spacing of the coordinate grid drawn for the model;
                 ``None`` disables the grid.
+            vlm_overrides: Optional BYOK fields (``api_key``, ``base_url``,
+                ``model``) supplied for this run; only used by the default
+                vision-model factory.
 
         Raises:
             RuntimeError: If the runner was already started.
@@ -199,6 +205,7 @@ class GuiRunner:
             raise RuntimeError("this runner was already started")
         self._started = True
         self._stop_requested = False
+        self._vlm_overrides = dict(vlm_overrides or {})
         self._closed.clear()
         self._thread = threading.Thread(
             target=self._worker,
@@ -312,6 +319,11 @@ class GuiRunner:
         thread = self._thread
         return thread is not None and thread.is_alive()
 
+    @property
+    def is_closed(self) -> bool:
+        """Whether the browser of this runner has been closed."""
+        return self._closed.is_set()
+
     # --- the worker ----------------------------------------------------------
 
     def _worker(
@@ -371,7 +383,7 @@ class GuiRunner:
             self._controller = controller
             await controller.open()
             await controller.goto(url)
-            vlm = self._vlm_factory(effective)
+            vlm = self._make_vlm(effective)
             logger = _QueueLogger(
                 self._logger_out or _default_log_path(),
                 self._queue,
@@ -413,8 +425,19 @@ class GuiRunner:
                 with contextlib.suppress(Exception):
                     logger.close()
 
-    # --- the browser ---------------------------------------------------------
+    def _make_vlm(self, settings: Settings) -> VLMProtocol:
+        """Build the vision model of the run, applying BYOK overrides."""
+        if self._custom_vlm_factory or not self._vlm_overrides:
+            return self._vlm_factory(settings)
+        return VLMClient(
+            load_vlm_config(
+                api_key=self._vlm_overrides.get("api_key"),
+                base_url=self._vlm_overrides.get("base_url"),
+                model=self._vlm_overrides.get("model"),
+            )
+        )
 
+    # --- the browser ---------------------------------------------------------
     async def _close_browser(self) -> None:
         """Release the held inputs and close the browser, exactly once.
 

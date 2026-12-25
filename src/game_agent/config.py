@@ -26,6 +26,8 @@ class Settings:
     max_hold_ms: int = 2000
     max_wheel_delta: int = 500
     confidence_threshold: float = 0.55
+    model_delay_min_s: float = 0.0
+    model_delay_max_s: float = 0.0
     allowed_keys: frozenset[str] = field(default_factory=lambda: _DEFAULT_ALLOWED_KEYS)
     allowed_buttons: frozenset[str] = field(default_factory=lambda: _DEFAULT_ALLOWED_BUTTONS)
 
@@ -56,5 +58,10 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
                 raise ValueError(f"{f.name} must be a finite float, got {raw!r}")
             if f.name == "confidence_threshold" and not 0.0 <= value <= 1.0:
                 raise ValueError(f"{f.name} must be within [0.0, 1.0], got {raw!r}")
+            if f.name in {"model_delay_min_s", "model_delay_max_s"} and value < 0:
+                raise ValueError(f"{f.name} must be non-negative, got {raw!r}")
             overrides[f.name] = value
-    return Settings(**overrides)
+    settings = Settings(**overrides)
+    if settings.model_delay_min_s > settings.model_delay_max_s:
+        raise ValueError("model_delay_min_s must not exceed model_delay_max_s")
+    return settings

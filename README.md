@@ -69,18 +69,24 @@ Run the browser tests (they exercise the controller, mostly against [examples/de
 endpoint and returns a schema-valid `Decision` — never arbitrary code. Model output that cannot be
 parsed is repaired once and then reported as a terminal `uncertain` decision.
 
-Configuration comes from `NVIDIA_*` variables, read by `load_vlm_config` (`src/game_agent/vlm.py`):
+Configuration comes from `OPENAI_*` or legacy `NVIDIA_*` variables, read by `load_vlm_config` (`src/game_agent/vlm.py`):
 
 | Variable | Required | Meaning |
 |---|---|---|
-| `NVIDIA_API_KEY` | yes | Bearer key for the endpoint; never logged or written to disk |
-| `NVIDIA_MODEL` | yes | Model name sent as the request's `model` field |
-| `NVIDIA_BASE_URL` | no | OpenAI-compatible base URL; defaults to `https://integrate.api.nvidia.com/v1` |
-| `NVIDIA_TIMEOUT_S` / `NVIDIA_MAX_TOKENS` / `NVIDIA_TEMPERATURE` | no | Per-call limits, defaulting to 60 s / 512 tokens / 0.0 |
+| `OPENAI_API_KEY` | yes* | BYOK Bearer key; never logged or written to disk |
+| `OPENAI_MODEL` | yes* | Model name sent as the request's `model` field |
+| `OPENAI_BASE_URL` | no | OpenAI-compatible base URL; defaults to `https://api.openai.com/v1` when using the OpenAI profile |
+| `OPENAI_TIMEOUT_S` / `OPENAI_MAX_TOKENS` / `OPENAI_TEMPERATURE` | no | Per-call limits, defaulting to 60 s / 512 tokens / 0.0 |
+| `NVIDIA_API_KEY` / `NVIDIA_MODEL` / `NVIDIA_BASE_URL` | fallback | Legacy configuration remains supported; OpenAI key/model fall back to NVIDIA when blank |
+| `GAME_AGENT_MODEL_DELAY_MIN_S` / `GAME_AGENT_MODEL_DELAY_MAX_S` | no | Random delay bounds in seconds between model decisions; defaults to `0` / `0` (disabled) |
+
+*When an OpenAI profile is selected, `OPENAI_*` key/model take precedence and missing values may fall back to the legacy `NVIDIA_*` key/model. An OpenAI base URL defaults to OpenAI and never inherits the NVIDIA endpoint.
 
 - **`.env` is read.** `load_vlm_config` loads `.env` (see `.env.example`) via `python-dotenv` and
   merges it *beneath* the process environment (shell variables win); `os.environ` is never mutated.
   Copy `.env.example` to `.env` and fill in the key **and** the model — and never commit `.env`.
+- **BYOK works with OpenAI-compatible endpoints.** Set `OPENAI_API_KEY`, `OPENAI_MODEL`, and optionally `OPENAI_BASE_URL`; blank fields fall back to legacy `NVIDIA_*` credentials/model, while the endpoint defaults to OpenAI. The GUI also has masked API key, base URL, and model fields; entered values stay in memory for that run and override environment configuration. The screenshot is sent to the selected provider when you start a run.
+- **Random model-call delay is optional.** Set `GAME_AGENT_MODEL_DELAY_MIN_S` and `GAME_AGENT_MODEL_DELAY_MAX_S` to seconds (for example `1800` and `1920`); the initial decision runs immediately, then each later decision waits a newly chosen duration in that range. In the GUI, enter bounds in minutes. Pause freezes the countdown and Stop prevents the next request.
 - **The live test is opt-in.** [tests/test_vlm_live.py](tests/test_vlm_live.py) drives the real
   browser to [examples/demo.html](examples/demo.html), screenshots it, and calls the real API
   (install Chromium first — see [Browser PoC](#browser-poc)):
@@ -89,9 +95,9 @@ Configuration comes from `NVIDIA_*` variables, read by `load_vlm_config` (`src/g
   .venv\Scripts\python -m pytest -m "live and browser" -v
   ```
 
-  It skips unless both `NVIDIA_API_KEY` and `NVIDIA_MODEL` resolve — the guard reads them through
-  `load_vlm_config`, exactly as the client does, so they may come from the process environment
-  **or** `.env`. As with the browser tests, a missing Chromium binary skips the test, never fails.
+  It skips unless a model key and model name resolve — the guard reads them through
+  `load_vlm_config`, exactly as the client does, so they may come from `OPENAI_*` or legacy
+  `NVIDIA_*` process variables **or** `.env`. As with the browser tests, a missing Chromium binary skips the test, never fails.
 - **The default suite stays offline.** The `live` marker is filtered out by the same `addopts` as
   the `browser` marker, so a plain `pytest` never touches the network or your API key. GUI tests
   are filtered out for the same reason unless they are explicitly selected.
@@ -167,7 +173,7 @@ Chromium build are missing, so a fresh checkout is never red:
 .venv\Scripts\python -m pytest -m "live and browser" tests/test_session_live.py -v
 ```
 
-It needs `NVIDIA_API_KEY` and `NVIDIA_MODEL` (see [Vision model (M2)](#vision-model-m2)) and the
+It needs model credentials from `OPENAI_*` or legacy `NVIDIA_*` variables (see [Vision model (M2)](#vision-model-m2)) and the
 Playwright Chromium build (see [Browser PoC](#browser-poc)).
 
 - **A note on the demo page.** [examples/demo.html](examples/demo.html) keeps its `Start` button on
@@ -206,8 +212,8 @@ $env:NVIDIA_PRICE_INPUT_PER_1M = "0.10"
 $env:NVIDIA_PRICE_OUTPUT_PER_1M = "0.40"
 ```
 
-If either price is absent, the GUI shows tokens without a cost. The API key is never displayed in
-the window or log.
+If either price is absent, the GUI shows tokens without a cost. The API key is masked in the window
+and is never written to the session log.
 
 ## Configuration
 
@@ -239,12 +245,12 @@ $env:GAME_AGENT_VIEWPORT_WIDTH = "1920"
 | `session_state.py` | `SessionState` — the single mutable owner of cross-action counters (action budget, accumulated hold time, consecutive failures, last action time) behind an injected `Clock`; exposes an immutable `StateSnapshot` |
 | `validation.py` | `validate(decision, snapshot, now, settings)` — **pure** gate: coordinate bounds, key/button allowlists, rate, budget, hold/wheel limits, confidence → `accepted | rejected(reason)` |
 | `state.py` | `StateMachine` — pure transition guard over `IDLE → OBSERVING → DECIDING → VALIDATING → ACTING → VERIFYING`, plus `RECOVERING`, `DONE`, `NEEDS_USER`, `STOPPED`; every state has an exit |
-| `logging.py` | `SessionLogger` — one JSON object per line, records linked by `observation_id` (`observation`, `decision`, `action`, `verify`); never writes secrets |
+| `logging.py` | `SessionLogger` — one JSON object per line, records linked by `observation_id` (`observation`, `decision`, `action`, `verify`, `delay`); never writes secrets |
 | `keys.py` | `to_playwright_key` — pure translation from agent key names (`up`, `space`, …) to Playwright key names (`ArrowUp`, `Space`, …); single characters and unknown names pass through unchanged, so a bad name surfaces as a Playwright error |
 | `controller.py` | `BrowserController` — the real async Playwright executor (M1): owns the browser lifecycle (`open`/`close`, one persistent Chromium context sized from `Settings`), `goto`, `screenshot` → `Observation`, and `execute`, which gates every action through `assert_executable` before dispatch. A held-input ledger (`held_keys`/`held_buttons`) backs the safe `release_all` recovery primitive; during `execute`, Playwright failures are wrapped as `ActionExecutionError` (policy violations raise `ActionNotAllowed`), so one `except ControllerError` covers the whole `execute` contract |
-| `vlm.py` | `VLMClient` + `load_vlm_config` — the real vision-model client (M2): turns a screenshot data URL plus goal into chat messages, POSTs them to an OpenAI-compatible `chat/completions` endpoint, and parses the reply into a schema-valid `Decision` (never arbitrary code); unparseable output is repaired once, then reported as a terminal `uncertain` decision; `NVIDIA_*` env/`.env` configuration (see [Vision model (M2)](#vision-model-m2)) |
+| `vlm.py` | `VLMClient` + `load_vlm_config` — the real vision-model client (M2): turns a screenshot data URL plus goal into chat messages, POSTs them to an OpenAI-compatible `chat/completions` endpoint, and parses the reply into a schema-valid `Decision` (never arbitrary code); unparseable output is repaired once, then reported as a terminal `uncertain` decision; `OPENAI_*` and legacy `NVIDIA_*` env/`.env` configuration (see [Vision model (M2)](#vision-model-m2)) |
 | `overlay.py` | `add_coordinate_grid` — the coordinate-grid overlay (M3): draws a labelled grid onto a **copy** of a screenshot with Pillow; spacing and labels are in CSS pixels (x labels along the bottom edge, y labels along the left edge, legend in the top-right corner), and the source image is never modified |
-| `session.py` | `Session` + `SessionResult` — the closed-loop driver (M3): runs observe → decide → validate → act → verify over an already-open controller, shows the model the grid-overlaid screenshot, verifies each action with a screenshot diff, and is bounded by `max_cycles`, the action budget, the consecutive-failure cap, the repeat limit and `stop()`; `release_all()` runs on every exit (see [Closed-loop session (M3)](#closed-loop-session-m3)) |
+| `session.py` | `Session` + `SessionResult` — the closed-loop driver (M3): runs observe → decide → validate → act → verify over an already-open controller, shows the model the grid-overlaid screenshot, verifies each action with a screenshot diff, optionally waits a randomized delay between model decisions (pausable/stoppable), and is bounded by `max_cycles`, the action budget, the consecutive-failure cap, the repeat limit and `stop()`; `release_all()` runs on every exit (see [Closed-loop session (M3)](#closed-loop-session-m3)) |
 | `gui.py` | The Tkinter desktop view (M5): URL/goal/viewport controls, Start/Pause/Resume/Stop, a scaled live screenshot preview, read-only event log, and status/cost bar; launch with `python -m game_agent.gui` |
 | `gui_model.py` | Pure GUI display helpers (M5): compact event formatting, screenshot preview-path selection, and token/cost accounting |
 | `gui_runner.py` | Background GUI runner (M5): runs one session on a worker thread, publishes JSONL and lifecycle events on a queue, and owns the headed browser's shutdown lifecycle |

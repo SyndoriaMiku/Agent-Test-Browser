@@ -112,6 +112,14 @@ def _format_model(event: dict) -> str:
     )
 
 
+def _format_delay(event: dict) -> str:
+    """``delay`` record: how long the session waited between model calls."""
+    delay = event.get("delay_s")
+    if not isinstance(delay, (int, float)) or isinstance(delay, bool):
+        return "delay"
+    return f"delay {event.get('observation_id') or '?'}  waiting {delay:.1f}s"
+
+
 def _format_status(event: dict) -> str:
     """Runner ``status`` record."""
     line = f"status {event.get('status')}"
@@ -141,6 +149,7 @@ _RENDERERS = {
     "action": _format_action_record,
     "verify": _format_verify,
     "model": _format_model,
+    "delay": _format_delay,
     "status": _format_status,
     "session_end": _format_session_end,
     "error": _format_error,

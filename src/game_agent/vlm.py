@@ -39,19 +39,63 @@ class VLMConfig:
     temperature: float = 0.0
 
 
-def _number(
+_OPENAI_DEFAULT_BASE_URL = "https://api.openai.com/v1"
+"""Default endpoint when a configuration uses the OpenAI provider profile."""
+
+_OPENAI_PROFILE_KEYS = ("OPENAI_API_KEY", "OPENAI_MODEL", "OPENAI_BASE_URL")
+"""Any non-empty one of these selects the OpenAI provider profile."""
+
+_LEGACY_PROFILE_KEYS = ("NVIDIA_API_KEY", "NVIDIA_MODEL", "NVIDIA_BASE_URL")
+"""Any non-empty one of these selects the legacy NVIDIA provider profile."""
+
+
+def _filled(env: Mapping[str, str], key: str) -> str | None:
+    """Return the value of *key* when it is non-empty, otherwise ``None``."""
+    raw = env.get(key)
+    return raw if raw is not None and raw.strip() else None
+
+
+def _profile_active(env: Mapping[str, str], keys: tuple[str, ...]) -> bool:
+    """Whether any non-empty variable in *keys* selects a provider profile."""
+    return any(_filled(env, key) is not None for key in keys)
+
+
+def _number_first(
     env: Mapping[str, str],
-    key: str,
+    keys: tuple[str, ...],
     parse: Callable[[str], float],
     default: float,
 ) -> float:
-    """Read numeric option *key* from *env*, falling back to *default*."""
-    raw = env.get(key)
-    return default if raw is None else parse(raw)
+    """Read the first non-empty numeric option in *keys*, else *default*."""
+    for key in keys:
+        raw = _filled(env, key)
+        if raw is not None:
+            return parse(raw)
+    return default
 
 
-def load_vlm_config(env: Mapping[str, str] | None = None) -> VLMConfig:
-    """Build :class:`VLMConfig` from ``NVIDIA_*`` variables.
+def load_vlm_config(
+    env: Mapping[str, str] | None = None,
+    *,
+    api_key: str | None = None,
+    base_url: str | None = None,
+    model: str | None = None,
+) -> VLMConfig:
+    """Build :class:`VLMConfig` from environment variables.
+
+    Variables:
+        - OpenAI-compatible profile: ``OPENAI_API_KEY``, ``OPENAI_MODEL``,
+          ``OPENAI_BASE_URL`` (default ``https://api.openai.com/v1``).
+        - Legacy NVIDIA profile: ``NVIDIA_API_KEY``, ``NVIDIA_MODEL``,
+          ``NVIDIA_BASE_URL`` (default ``https://integrate.api.nvidia.com/v1``).
+        - Per-call options: ``OPENAI_*`` or ``NVIDIA_*`` for
+          ``TIMEOUT_S`` / ``MAX_TOKENS`` / ``TEMPERATURE``.
+
+    When any non-empty ``OPENAI_*`` variable is present, the OpenAI profile
+    is selected: ``OPENAI_*`` fields win, missing key/model fall back to
+    ``NVIDIA_*``, and a missing base URL defaults to the OpenAI endpoint
+    (never to the NVIDIA one). With no OpenAI variable present the NVIDIA
+    profile is used unchanged.
 
     Args:
         env: Explicit mapping to read. When given (even empty) it is the
@@ -59,21 +103,57 @@ def load_vlm_config(env: Mapping[str, str] | None = None) -> VLMConfig:
             consulted. When ``None``, ``.env`` values are merged beneath
             the process environment (process wins); ``os.environ`` is
             never mutated.
+        api_key: Optional override for the currently selected provider profile;
+            blank means no override.
+        base_url: Optional override for the selected profile's endpoint.
+        model: Optional override for the selected profile's model.
 
     Returns:
         The resolved configuration. ``api_key`` and ``model`` have no
-        defaults and stay ``None`` unless ``NVIDIA_API_KEY`` /
-        ``NVIDIA_MODEL`` provide them.
+        defaults and stay ``None`` unless the environment provides them.
     """
     if env is None:
         env = {**dotenv_values(), **os.environ}
+    else:
+        env = dict(env)
+    has_openai = _profile_active(env, _OPENAI_PROFILE_KEYS)
+    has_legacy = _profile_active(env, _LEGACY_PROFILE_KEYS)
+    has_overrides = any(
+        value is not None and value.strip() for value in (api_key, base_url, model)
+    )
+    # GUI overrides stay with the configured provider; fresh GUI configuration
+    # keeps the OpenAI-compatible default.
+    use_openai = has_openai or (not has_legacy and has_overrides)
+    profile = "OPENAI" if use_openai else "NVIDIA"
+    if api_key is not None and api_key.strip():
+        env[f"{profile}_API_KEY"] = api_key
+    if base_url is not None and base_url.strip():
+        env[f"{profile}_BASE_URL"] = base_url
+    if model is not None and model.strip():
+        env[f"{profile}_MODEL"] = model
+
+    if use_openai:
+        resolved_key = _filled(env, "OPENAI_API_KEY") or _filled(env, "NVIDIA_API_KEY")
+        resolved_model = _filled(env, "OPENAI_MODEL") or _filled(env, "NVIDIA_MODEL")
+        resolved_base_url = _filled(env, "OPENAI_BASE_URL") or _OPENAI_DEFAULT_BASE_URL
+    else:
+        resolved_key = _filled(env, "NVIDIA_API_KEY")
+        resolved_model = _filled(env, "NVIDIA_MODEL")
+        resolved_base_url = _filled(env, "NVIDIA_BASE_URL") or VLMConfig.base_url
+
     return VLMConfig(
-        base_url=env.get("NVIDIA_BASE_URL", VLMConfig.base_url),
-        model=env.get("NVIDIA_MODEL"),
-        api_key=env.get("NVIDIA_API_KEY"),
-        timeout_s=_number(env, "NVIDIA_TIMEOUT_S", float, VLMConfig.timeout_s),
-        max_tokens=_number(env, "NVIDIA_MAX_TOKENS", int, VLMConfig.max_tokens),
-        temperature=_number(env, "NVIDIA_TEMPERATURE", float, VLMConfig.temperature),
+        base_url=resolved_base_url,
+        model=resolved_model,
+        api_key=resolved_key,
+        timeout_s=_number_first(
+            env, ("OPENAI_TIMEOUT_S", "NVIDIA_TIMEOUT_S"), float, VLMConfig.timeout_s
+        ),
+        max_tokens=_number_first(
+            env, ("OPENAI_MAX_TOKENS", "NVIDIA_MAX_TOKENS"), int, VLMConfig.max_tokens
+        ),
+        temperature=_number_first(
+            env, ("OPENAI_TEMPERATURE", "NVIDIA_TEMPERATURE"), float, VLMConfig.temperature
+        ),
     )
 
 
@@ -456,9 +536,9 @@ class VLMClient:
         config = self._config or load_vlm_config()
         self.model = config.model
         if not config.api_key:
-            raise VLMError("no API key configured (set NVIDIA_API_KEY)")
+            raise VLMError("no API key configured (set OPENAI_API_KEY or NVIDIA_API_KEY)")
         if not config.model:
-            raise VLMError("no model configured (set NVIDIA_MODEL)")
+            raise VLMError("no model configured (set OPENAI_MODEL or NVIDIA_MODEL)")
 
         path = observation.screenshot_path
         if not path:
